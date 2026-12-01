@@ -10,6 +10,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -30,6 +32,10 @@ import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Bg = Color(0xFF080D14)
 private val Panel = Color(0xFF111B27)
@@ -81,6 +87,9 @@ private fun HabibDnsScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf("-- ms") }
+    var fetching by remember { mutableStateOf(false) }
+    var fetchMessage by remember { mutableStateOf("برای دریافت فهرست DNS روی دکمه زیر بزنید") }
+    var fetchedDns by remember { mutableStateOf(listOf<String>()) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         while (true) {
@@ -97,7 +106,7 @@ private fun HabibDnsScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
             )
         ) {
             Column(
-                Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 20.dp, vertical = 16.dp),
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding().padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -194,8 +203,70 @@ private fun HabibDnsScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
                         Text(if (testing) "در حال آزمایش..." else "آزمایش پاسخ DNS")
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                Text("HABIB GAME DNS  •  نسخه 1.0.0", color = Muted, fontSize = 10.sp)
+                Spacer(Modifier.height(12.dp))
+                Column(
+                    Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(18.dp))
+                        .border(1.dp, Color.White.copy(.06f), RoundedCornerShape(18.dp)).padding(15.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.CloudDownload, null, tint = Green)
+                        Spacer(Modifier.width(8.dp))
+                        Text("دریافت DNS از سرورهای GetDNS", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(fetchMessage, color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
+                    Spacer(Modifier.height(9.dp))
+                    Button(
+                        onClick = {
+                            if (!fetching) {
+                                fetching = true
+                                fetchMessage = "در حال ارتباط با سرورهای GetDNS..."
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) { GetDnsFetcher.fetch() }
+                                    fetchedDns = result.addresses
+                                    fetchMessage = result.message
+                                    if (result.addresses.isNotEmpty()) {
+                                        if (upstream !in result.addresses) {
+                                            upstream = result.addresses.first()
+                                            prefs.edit().putString("upstream", upstream).apply()
+                                        }
+                                    }
+                                    fetching = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !fetching,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1C3440), contentColor = Green)
+                    ) {
+                        Icon(Icons.Default.CloudDownload, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (fetching) "در حال دریافت..." else "دریافت DNS با یک کلیک")
+                    }
+                    fetchedDns.forEach { address ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = upstream == address,
+                                onClick = {
+                                    upstream = address
+                                    prefs.edit().putString("upstream", address).apply()
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = Green)
+                            )
+                            Text(address, color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp)
+                            TextButton(onClick = {
+                                upstream = address
+                                prefs.edit().putString("upstream", address).apply()
+                            }) { Text("انتخاب", color = Green) }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+                Text("HABIB GAME DNS  •  نسخه 1.0.1", color = Muted, fontSize = 10.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "این نسخه فقط درخواست‌های DNS روی IPv4 را هدایت می‌کند؛ ترافیک بازی از VPN عبور نمی‌کند.",
@@ -234,4 +305,65 @@ private object DnsProbe {
             "${(System.nanoTime() - start) / 1_000_000} ms"
         }
     } catch (_: Exception) { "ناموفق" }
+}
+
+
+private data class GetDnsResult(val addresses: List<String>, val message: String)
+
+private object GetDnsFetcher {
+    private val endpoints = listOf(
+        "https://ir.get.188-wz.ir/getdns",
+        "https://tv.novatechland.ir/getdns"
+    )
+    private val ipv4 = Regex("""(?<![\d.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\d.])""")
+
+    fun fetch(): GetDnsResult {
+        val failures = mutableListOf<String>()
+        for (endpoint in endpoints) {
+            try {
+                val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                    setRequestProperty("User-Agent", "HABIB-GAME-DNS/1.0.1")
+                    instanceFollowRedirects = true
+                }
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                connection.disconnect()
+                if (code !in 200..299) {
+                    failures += "$endpoint پاسخ HTTP $code داد"
+                    continue
+                }
+                val found = extractAddresses(body)
+                if (found.isNotEmpty()) {
+                    return GetDnsResult(found, "تعداد ${found.size} آدرس DNS دریافت شد. یکی را انتخاب کنید.")
+                }
+                failures += "$endpoint پاسخ داد، اما IP قابل‌تشخیص در پاسخ نبود"
+            } catch (e: Exception) {
+                failures += "$endpoint: ${e.javaClass.simpleName}"
+            }
+        }
+        return GetDnsResult(emptyList(), "دریافت انجام نشد. سرورها ممکن است در دسترس نباشند یا قالب پاسخ تغییر کرده باشد. " + failures.joinToString("؛ "))
+    }
+
+    private fun extractAddresses(body: String): List<String> {
+        val values = linkedSetOf<String>()
+        // Accept JSON arrays, objects and plain-text responses. Extract only valid IPv4 addresses.
+        fun scanText(text: String) {
+            ipv4.findAll(text).forEach { match ->
+                val candidate = match.value
+                try {
+                    val parsed = InetAddress.getByName(candidate)
+                    if (parsed is java.net.Inet4Address && parsed.hostAddress == candidate &&
+                        !candidate.startsWith("0.") && candidate != "255.255.255.255"
+                    ) values.add(candidate)
+                } catch (_: Exception) {}
+            }
+        }
+        scanText(body)
+        return values.toList()
+    }
 }
